@@ -292,7 +292,7 @@ function Invoke-AIModelText {
 
     $text = [Text.StringBuilder]::new()
     $parsed = 0
-    $responseState = [ordered]@{Terminal=$false;InputTokens=0L;OutputTokens=0L}
+    $responseState = [ordered]@{Terminal=$false;Truncated=$false;InputTokens=0L;OutputTokens=0L}
     $first = $true
     $toolCalls = [ordered]@{}
     $sanitizer = [PSAITerminal.AITerminalStreamingTextSanitizer]::new()
@@ -303,7 +303,10 @@ function Invoke-AIModelText {
         Read-AIStreamPayloads $reader $requestToken | ForEach-Object {
             $payload = [string]$_
             if (-not $payload) { return }
-            if ($payload -eq '[DONE]') { $responseState.Terminal = $true; return }
+            if ($payload -eq '[DONE]') {
+                if ($Model.protocol -eq 'OpenAIChat') { $responseState.Terminal = $true }
+                return
+            }
             try { $chunk = $payload | ConvertFrom-Json -ErrorAction Stop }
             catch { throw "模型接口返回了无法解析的流数据：$(Protect-AIText $payload 1024)" }
             $parsed++
@@ -331,7 +334,9 @@ function Invoke-AIModelText {
                             $arguments = [string](Get-AIProperty $function 'arguments')
                             if ($arguments) { $toolCalls[$index].arguments += $arguments }
                         }
-                        if ($null -ne (Get-AIProperty $choice 'finish_reason')) { $responseState.Terminal = $true }
+                        $reason = [string](Get-AIProperty $choice 'finish_reason')
+                        if ($reason -in @('stop','tool_calls','function_call')) { $responseState.Terminal = $true }
+                        elseif ($reason) { $responseState.Truncated = $true }
                     }
                 }
                 'Anthropic' {
@@ -359,6 +364,12 @@ function Invoke-AIModelText {
                         }
                     }
                     elseif ($type -eq 'message_stop') { $responseState.Terminal = $true }
+                    elseif ($type -eq 'message_delta') {
+                        $reason = [string](Get-AIProperty (Get-AIProperty $chunk 'delta') 'stop_reason')
+                        if ($reason -in @('max_tokens','model_context_window_exceeded','refusal')) {
+                            $responseState.Truncated = $true
+                        }
+                    }
                     $usage = Get-AIProperty (Get-AIProperty $chunk 'message') 'usage'
                     if ($usage) { $responseState.InputTokens=[long](Get-AIProperty $usage 'input_tokens');$responseState.OutputTokens=[long](Get-AIProperty $usage 'output_tokens') }
                     # message_delta 携带最终输出用量。
@@ -384,14 +395,13 @@ function Invoke-AIModelText {
         $response.Dispose(); $request.Dispose(); $client.Dispose(); $linkedSource.Dispose(); $timeoutSource.Dispose(); $secret=$null
     }
     if ($parsed -eq 0) { throw '模型流式响应中没有可解析的数据。' }
-    if (-not $responseState.Terminal) {
-        if ($text.Length -gt 0 -or $toolCalls.Count -gt 0) {
-            Write-Verbose '模型流式响应在连接正常关闭前未包含显式完成标记，按已接收内容正常返回。'
-            $responseState.Terminal = $true
-        } else {
-            throw '模型流式响应在完成标志之前中断。'
-        }
+    $complete = $responseState.Terminal -and -not $responseState.Truncated
+    if (-not $complete) {
+        if ($toolCalls.Count) { throw '模型工具提议不完整，已丢弃，请重试。' }
+        if (-not $text.Length) { throw '模型流式响应在完成标志之前中断。' }
+        if (-not $NoRender) { Write-Warning '模型回复可能不完整，已保留收到的文本，可要求模型继续。' }
     }
+    if ($toolCalls.Count -gt 1) { throw '模型一次给出了多条工具提议，请每次只提议一条命令。' }
     if ($text.Length -eq 0 -and $toolCalls.Count -eq 0) { throw '模型没有返回文本或工具调用。' }
-    [pscustomobject]@{Text=$text.ToString();ToolCalls=@($toolCalls.Values);InputTokens=[long]$responseState.InputTokens;OutputTokens=[long]$responseState.OutputTokens}
+    [pscustomobject]@{Text=$text.ToString();ToolCalls=@($toolCalls.Values);Complete=$complete;InputTokens=[long]$responseState.InputTokens;OutputTokens=[long]$responseState.OutputTokens}
 }

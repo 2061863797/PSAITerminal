@@ -1,6 +1,6 @@
 ﻿@{
     RootModule = 'PSAITerminal.psm1'
-    ModuleVersion = '2.0.1'
+    ModuleVersion = '2.0.2'
     GUID = 'ac841eb9-b63e-4dd0-9974-c6e7ca4a1682'
     Author = 'LXT'
     CompanyName = 'PSAITerminal'
@@ -30,7 +30,7 @@
             Tags = @('AI', 'Terminal', 'PowerShell', 'PSReadLine', 'Windows')
             LicenseUri = 'https://opensource.org/license/mit'
             ProjectUri = 'https://github.com/2061863797/PSAITerminal'
-            ReleaseNotes = '2.0.1：修复新终端第一次请求必定失败、Anthropic 执行命令后下一轮请求失败；修复中文引号截断任务；堵住 reg.exe、完整路径、-f 缩写、Start-Process 启动 shell 等绕过高风险确认的写法；免确认列表不再放行重定向、赋值和 .NET 调用，git 等工具按子命令匹配；修复终端使用较久后 F7 取不到报错原文。'
+            ReleaseNotes = '2.0.2：拒绝流式响应中被截断或同时返回的多条工具提议。普通文本中途断开时保留已接收内容并标明不完整。'
         }
     }
 }

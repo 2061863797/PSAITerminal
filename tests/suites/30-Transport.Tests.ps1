@@ -191,6 +191,25 @@ $openAIToolChunk = @{choices=@(@{delta=@{tool_calls=@(@{index=0;id='call-1';func
 $anthropicStart = @{type='content_block_start';index=0;content_block=@{type='tool_use';id='call-1';name='powershell';input=@{}}} | ConvertTo-Json -Compress
 $anthropicDelta = @{type='content_block_delta';index=0;delta=@{type='input_json_delta';partial_json=$normalizedArguments}} | ConvertTo-Json -Compress
 $anthropicStop = @{type='message_stop'} | ConvertTo-Json -Compress
+function Invoke-TestStreamResponse([string]$Protocol, [string]$Payload) {
+    $mockServer = Start-AIMockServer @($Payload)
+    try {
+        & $module { param($port,$protocol)
+            $model=[ordered]@{name='mock';protocol=$protocol;endpoint="http://127.0.0.1:$port";modelId='mock';parameters=@{};capabilities=@{streaming=$true;toolCalling=$true;usage=$false}}
+            Invoke-AIModelText -Model $model -Prompt hi -NoRender -EnableTools -SecretOverride key
+        } $mockServer.Port $Protocol
+    } finally { Stop-AIMockServer $mockServer }
+}
+$partialText = Invoke-TestStreamResponse OpenAIChat $firstStreamEvent
+Assert-Equal 'he' $partialText.Text '缺少完成标记时保留文本。'
+Assert-Equal $false $partialText.Complete '部分文本不可标记为完整。'
+$unfinished = $openAIToolChunk.Replace('"finish_reason":"tool_calls"', '"finish_reason":null')
+Assert-Throws { Invoke-TestStreamResponse OpenAIChat "data: $unfinished" } '提议不完整' '缺少完成标记的提议必须被拒绝。'
+$truncatedCall = $openAIToolChunk.Replace('"finish_reason":"tool_calls"', '"finish_reason":"length"')
+Assert-Throws { Invoke-TestStreamResponse OpenAIChat "data: $truncatedCall`n`ndata: [DONE]`n`n" } '提议不完整' 'DONE 不应掩盖截断。'
+Assert-Throws { Invoke-TestStreamResponse Anthropic "data: $anthropicStart`n`ndata: $anthropicDelta`n`n" } '提议不完整' '缺少 message_stop 必须被拒绝。'
+$secondCall = $openAIToolChunk.Replace('"index":0', '"index":1').Replace('call-1','call-2')
+Assert-Throws { Invoke-TestStreamResponse OpenAIChat "data: $unfinished`n`ndata: $secondCall`n`n" } '多条工具提议' '不得静默丢弃第二条命令。'
 $protocolFixtures = @(
     @{Protocol='OpenAIChat';Payload="data: $openAIToolChunk`r`n`r`ndata: [DONE]`r`n`r`n"},
     @{Protocol='Anthropic';Payload="data: $anthropicStart`r`n`r`ndata: $anthropicDelta`r`n`r`ndata: $anthropicStop`r`n`r`n"}
@@ -205,6 +224,7 @@ foreach ($fixture in $protocolFixtures) {
             } $server.Port $fixture.Protocol
         } catch { throw "$($fixture.Protocol) 流解析失败：$($_.Exception.Message)`n$($_.ScriptStackTrace)" }
         Assert-Equal 1 @($toolResult.ToolCalls).Count "$($fixture.Protocol) 必须解析原生工具调用。"
+        Assert-Equal $true $toolResult.Complete '完整流应有完成标记。'
         try { $proposal = & $module { param($call) ConvertFrom-AIToolCall $call } $toolResult.ToolCalls[0] }
         catch { throw "$($fixture.Protocol) 工具参数解析失败：$($_.Exception.Message)；原始参数：$($toolResult.ToolCalls[0].arguments)" }
         Assert-Equal 'Get-Date' $proposal.command "$($fixture.Protocol) 工具参数归一化失败。"
