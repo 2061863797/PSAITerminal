@@ -185,12 +185,13 @@ try {
     } $redirectSource.Port } 'HTTP 302' '带凭据的模型请求不能自动跟随重定向。'
 } finally { Stop-AIMockServer $redirectSource }
 
-$singlePlan = [ordered]@{mode='Single';steps=@('读取日期');completionCondition='显示日期'}
-$normalizedArguments = [ordered]@{purpose='读取日期';command='Get-Date';expectedOutcome='显示日期';sideEffects='无';rollbackHint='无需回滚';plan=$singlePlan;stepIndex=1;stepRole='Operation';afterSuccess='Complete'} | ConvertTo-Json -Depth 10 -Compress
+# 使用当前 New-AIPowerShellToolSchema 声明的两个字段，额外字段的拒绝用例见 55。
+$normalizedArguments = [ordered]@{purpose='读取日期';command='Get-Date'} | ConvertTo-Json -Compress
 $openAIToolChunk = @{choices=@(@{delta=@{tool_calls=@(@{index=0;id='call-1';function=@{name='powershell';arguments=$normalizedArguments}})};finish_reason='tool_calls'})} | ConvertTo-Json -Depth 10 -Compress
 $anthropicStart = @{type='content_block_start';index=0;content_block=@{type='tool_use';id='call-1';name='powershell';input=@{}}} | ConvertTo-Json -Compress
 $anthropicDelta = @{type='content_block_delta';index=0;delta=@{type='input_json_delta';partial_json=$normalizedArguments}} | ConvertTo-Json -Compress
-$anthropicStop = @{type='message_stop'} | ConvertTo-Json -Compress
+$anthropicStop = '{"type":"content_block_stop","index":0}' + "`n`ndata: " +
+    '{"type":"message_delta","delta":{"stop_reason":"tool_use"}}' + "`n`ndata: " + '{"type":"message_stop"}'
 function Invoke-TestStreamResponse([string]$Protocol, [string]$Payload) {
     $mockServer = Start-AIMockServer @($Payload)
     try {

@@ -29,7 +29,7 @@ Directory.CreateDirectory(stateRoot);
 string alternateManifestPath = manifestPath;
 if (!useProfile)
 {
-    string moduleVersion = "2.0.2";
+    string moduleVersion = "2.0.3";
     foreach (string line in File.ReadLines(manifestPath))
     {
         string trimmed = line.Trim();
@@ -120,7 +120,7 @@ try
     {
         // 合成模型只返回内存响应，用真实按键验证路由，不连接在线服务。
         string modelName = "conpty-" + Guid.NewGuid().ToString("N");
-        terminal.Send($"New-PSAIModel -Name '{modelName}' -Protocol OpenAIChat -Endpoint http://127.0.0.1:1 -ModelId fixture|Out-Null;Select-PSAIModel '{modelName}'|Out-Null;& ([AppDomain]::CurrentDomain.GetData('__PSAITerminalPromptIntegrationState')).Owner {{$script:ConptyOriginal=(Get-Command Invoke-AISessionModel).ScriptBlock;$script:ConptyCount=0;$script:ConptyTools=0;$script:ConptyNext='';$script:ConptyChoices=$true;function script:Read-Host {{param($Prompt) if($script:ConptyChoices){{$c=$script:ConptyNext;$script:ConptyNext='';$c}}else{{Microsoft.PowerShell.Utility\\Read-Host $Prompt}}}};function script:Invoke-AISessionModel {{param($Model,$Instruction,[switch]$EnableTools,[switch]$NoRender,$CancellationToken) [void]$Model;[void]$NoRender;[void]$CancellationToken;[void]$Instruction;$script:ConptyCount++;$calls=@();$last=@($script:CurrentSession.turns)[-1];if($EnableTools -and $last.kind -ne 'tool_result'){{$script:ConptyTools++;$cmd=if($script:ConptyNext -eq 'e'){{\"Write-Output ('__PSAI_EDIT_'+'RAN__')\"}}else{{\"Write-Output '__PSAI_FIXTURE_RESULT_$($script:ConptyTools)__'\"}};$calls=@(@{{name='powershell';arguments=@{{purpose='fixture';command=$cmd}}}})}};[pscustomobject]@{{Text='fixture-text';ToolCalls=$calls;InputTokens=0L;OutputTokens=0L}}}}}};Write-Output ('__PSAI_FIXTURE_'+'READY__')\r");
+        terminal.Send($"New-PSAIModel -Name '{modelName}' -Protocol OpenAIChat -Endpoint http://127.0.0.1:1 -ModelId fixture|Out-Null;Select-PSAIModel '{modelName}'|Out-Null;& ([AppDomain]::CurrentDomain.GetData('__PSAITerminalPromptIntegrationState')).Owner {{$script:ConptyOriginal=(Get-Command Invoke-AIModelText).ScriptBlock;$script:ConptyCount=0;$script:ConptyTools=0;$script:ConptyNext='';$script:ConptyChoices=$true;function script:Read-Host {{param($Prompt) if($script:ConptyChoices){{$c=$script:ConptyNext;$script:ConptyNext='';$c}}else{{Microsoft.PowerShell.Utility\\Read-Host $Prompt}}}};function script:Invoke-AIModelText {{param($Model,$Messages,[switch]$EnableTools,[switch]$NoRender,$CancellationToken,$RequestState) $script:ConptyCount++;$calls=@();$last=@($script:CurrentSession.turns)[-1];if($EnableTools -and $last.kind -ne 'tool_result'){{$script:ConptyTools++;$cmd=if($script:ConptyNext -eq 'e'){{\"Write-Output ('__PSAI_EDIT_'+'RAN__')\"}}else{{\"Write-Output '__PSAI_FIXTURE_RESULT_$($script:ConptyTools)__'\"}};$calls=@(@{{id='fixture';name='powershell';arguments=@{{purpose='fixture';command=$cmd}}}})}};[pscustomobject]@{{Text='fixture-text';Complete=$true;ToolCalls=$calls;InputTokens=0L;OutputTokens=0L}}}}}};Write-Output ('__PSAI_FIXTURE_'+'READY__')\r");
         terminal.WaitFor("__PSAI_FIXTURE_READY__", TimeSpan.FromSeconds(10));
         terminal.WaitForAfter("PS ", "__PSAI_FIXTURE_READY__", TimeSpan.FromSeconds(10));
         // 模式标记必须由真实 prompt 动态显示，且不能依赖预先配置模型。
@@ -197,7 +197,7 @@ try
         terminal.Send("\u001bOR");
         terminal.WaitFor("__PSAI_MODE_OFF__", TimeSpan.FromSeconds(10));
         terminal.WaitForAfter("PS ", "__PSAI_MODE_OFF__", TimeSpan.FromSeconds(10));
-        terminal.Send("& ([AppDomain]::CurrentDomain.GetData('__PSAITerminalPromptIntegrationState')).Owner {Set-Item function:script:Invoke-AISessionModel -Value $script:ConptyOriginal;$script:ConptyChoices=$false;$script:Config.models.Clear();$script:Config.activeModel=$null};Write-Output ('__PSAI_FIXTURE_'+'REMOVED__')\r");
+        terminal.Send("& ([AppDomain]::CurrentDomain.GetData('__PSAITerminalPromptIntegrationState')).Owner {Set-Item function:script:Invoke-AIModelText -Value $script:ConptyOriginal;$script:ConptyChoices=$false;$script:Config.models.Clear();$script:Config.activeModel=$null};Write-Output ('__PSAI_FIXTURE_'+'REMOVED__')\r");
         terminal.WaitFor("__PSAI_FIXTURE_REMOVED__", TimeSpan.FromSeconds(10));
         terminal.WaitForAfter("PS ", "__PSAI_FIXTURE_REMOVED__", TimeSpan.FromSeconds(10));
 

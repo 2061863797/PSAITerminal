@@ -1,18 +1,22 @@
 ﻿# 回归测试共用的断言、合成数据与模拟服务。只定义函数，没有副作用，可被各测试脚本点源。
 
 function Assert-Equal($Expected, $Actual, [string]$Message) {
+    $script:AssertionCount++
     if ($Expected -ne $Actual) { throw "$Message`n预期：$Expected`n实际：$Actual" }
 }
 
 function Assert-True([bool]$Value, [string]$Message) {
+    $script:AssertionCount++
     if (-not $Value) { throw $Message }
 }
 
 function Assert-Match([AllowNull()][string]$Value, [string]$Pattern, [string]$Message) {
+    $script:AssertionCount++
     if ($Value -notmatch $Pattern) { throw "$Message`n实际：$Value" }
 }
 
 function Assert-Throws([scriptblock]$Action, [string]$Pattern, [string]$Message) {
+    $script:AssertionCount++
     try { & $Action; throw $Message }
     catch { if ($_.Exception.Message -eq $Message -or $_.Exception.Message -notmatch $Pattern) { throw } }
 }
@@ -83,10 +87,18 @@ function Start-AIMockServer([string[]]$Responses) {
                         $splitLength = [int]$Matches[2]
                         $responsePayload = $Matches[3]
                     }
+                    # 声明下一块后提前关闭 TCP，迫使 HttpClient 在读到第一块之后报告传输失败。
+                    $broken = $responsePayload.StartsWith('__BROKEN__')
+                    if ($broken) { $responsePayload = $responsePayload.Substring(10) }
                     $body = [Text.Encoding]::UTF8.GetBytes($responsePayload)
+                    $framing = "Content-Length: $($body.Length)"
+                    if ($broken) {
+                        $framing = 'Transfer-Encoding: chunked'
+                        $body = [Text.Encoding]::UTF8.GetBytes("$($body.Length.ToString('X'))`r`n$responsePayload`r`n10`r`n")
+                    }
                     if ($splitLength -lt 0 -or $splitLength -gt $body.Length) { throw '分段响应位置无效。' }
                     $header = [Text.Encoding]::ASCII.GetBytes(
-                        "HTTP/1.1 $statusCode $statusText`r`n${extraHeaders}Content-Type: text/event-stream`r`nContent-Length: $($body.Length)`r`nConnection: close`r`n`r`n")
+                        "HTTP/1.1 $statusCode $statusText`r`n${extraHeaders}Content-Type: text/event-stream`r`n$framing`r`nConnection: close`r`n`r`n")
                     $stream.Write($header, 0, $header.Length)
                     if ($splitLength -gt 0) {
                         $stream.Write($body, 0, $splitLength)
@@ -189,12 +201,15 @@ function ConvertTo-AIMockAnthropicSse([string]$Text, $ToolArguments) {
     if ($Text) {
         $events.Add(@{type='content_block_start';index=0;content_block=@{type='text';text=''}})
         $events.Add(@{type='content_block_delta';index=0;delta=@{type='text_delta';text=$Text}})
+        $events.Add(@{type='content_block_stop';index=0})
     }
     if ($null -ne $ToolArguments) {
         $events.Add(@{type='content_block_start';index=1;content_block=@{type='tool_use';id='toolu_1';name='powershell';input=@{}}})
         $events.Add(@{type='content_block_delta';index=1;delta=@{type='input_json_delta';partial_json=($ToolArguments | ConvertTo-Json -Depth 20 -Compress)}})
+        $events.Add(@{type='content_block_stop';index=1})
     }
-    $events.Add(@{type='message_delta';usage=@{output_tokens=1}})
+    $reason = if ($null -ne $ToolArguments) { 'tool_use' } else { 'end_turn' }
+    $events.Add(@{type='message_delta';delta=@{stop_reason=$reason};usage=@{output_tokens=1}})
     $events.Add(@{type='message_stop'})
     ($events | ForEach-Object { "event: $($_.type)`r`ndata: $($_ | ConvertTo-Json -Depth 20 -Compress)`r`n`r`n" }) -join ''
 }

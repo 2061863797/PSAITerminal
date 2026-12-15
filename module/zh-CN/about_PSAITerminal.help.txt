@@ -61,6 +61,11 @@
     否则自动补 /v1。本机地址可以不填 API Key。
     API Key 保存在 Windows 凭据管理器中，不写入 JSON 配置。
 
+流式回答与模型测试
+    收到不完整提示后，可以要求模型继续。已收到的文字保留在会话中，
+    本次工具提议失效。Test-PSAIModel -ProbeCapabilities 只验证 Get-Date
+    提议，不执行命令，失败时保留原有配置。
+
 常用命令
     ai help | ai clear | ai new <名称> | ai mode Off|AI|Auto
     Get-PSAIModel、Select-PSAIModel、Test-PSAIModel

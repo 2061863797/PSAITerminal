@@ -282,43 +282,56 @@ function Test-PSAIModel {
             $modelListAvailable = $true
             $modelListed = @($remote | Where-Object Id -eq $model.modelId).Count -gt 0
         } catch {
+            if ($CancellationToken.IsCancellationRequested) { throw }
             $listWarning = Protect-AIText $_.Exception.Message 2048
         }
 
+        $requestState = @{Connected=$false;Status='RequestError'}
+        $result = [pscustomobject]@{
+            Name = $Name; Success = $false; Endpoint = [string]$model.endpoint; ModelId = [string]$model.modelId
+            ModelListAvailable = $modelListAvailable; ModelListed = $modelListed; AvailableModelCount = $remote.Count
+            GenerationProbed = $true; ToolCallingProbed = [bool]$ProbeCapabilities; ToolCallingSupported = $null
+            Connected = $false; Complete = $false; Status = $null; HasText = $false
+            UsageReported = $null; Response = $null; Warning = $listWarning; Error = $null
+        }
         try {
             $probePrompt = if ($ProbeCapabilities) {
                 '不要执行任何操作。请调用 powershell 工具提出 Get-Date 命令，用于验证结构化工具能力。'
             } else { '只回复 OK，不要调用工具。' }
             $probe = Invoke-AIModelText -Model $model -Prompt $probePrompt -NoRender `
-                -EnableTools:$ProbeCapabilities -SecretOverride $plain -CancellationToken $CancellationToken
+                -EnableTools:$ProbeCapabilities -SecretOverride $plain -CancellationToken $CancellationToken -RequestState $requestState
+            $result.Complete = $probe.Complete
+            $result.HasText = -not [string]::IsNullOrWhiteSpace($probe.Text)
+            $result.Response = Protect-AIText ([PSAITerminal.AITerminalSecurity]::ProtectText($probe.Text,[string[]]@($plain),2048)) 2048
+            if (-not $probe.Complete) { throw "生成未完成。$($probe.Error)" }
+            if ($ProbeCapabilities) {
+                if ($probe.ToolCalls.Count -ne 1) { throw '生成已完成，但未返回指定的工具调用，无法确认工具能力。' }
+                $proposal = ConvertFrom-AIToolCall $probe.ToolCalls[0]
+                if ($proposal.command.Trim() -ne 'Get-Date') { throw '返回的工具命令与探测要求 Get-Date 不符。' }
+                $result.ToolCallingSupported = $true
+            } elseif (-not $result.HasText) { throw '生成已完成，但没有有效文本。' }
         } catch {
-            return [pscustomobject]@{
-                Name = $Name; Success = $false; Endpoint = [string]$model.endpoint; ModelId = [string]$model.modelId
-                ModelListAvailable = $modelListAvailable; ModelListed = $modelListed; AvailableModelCount = $remote.Count
-                GenerationProbed = $true; ToolCallingProbed = [bool]$ProbeCapabilities; ToolCallingSupported = $null
-                UsageReported = $null; Response = $null; Warning = $listWarning
-                Error = Protect-AIText $_.Exception.Message 4096
-            }
+            if ($CancellationToken.IsCancellationRequested) { throw }
+            $detail = [PSAITerminal.AITerminalSecurity]::ProtectText($_.Exception.Message,[string[]]@($plain),4096)
+            $result.Error = Protect-AIText $detail 4096
+            if (-not $result.Complete) { $result.Error = "[$($requestState.Status)] $($result.Error)" }
+            return $result
+        } finally {
+            $result.Connected = $requestState.Connected
+            $result.Status = $requestState.Status
         }
 
-        $toolCallingSupported = if ($ProbeCapabilities) { @($probe.ToolCalls).Count -gt 0 } else { $null }
-        $usageReported = ([long]$probe.InputTokens -gt 0 -or [long]$probe.OutputTokens -gt 0)
+        $result.UsageReported = ([long]$probe.InputTokens -gt 0 -or [long]$probe.OutputTokens -gt 0)
         if ($ProbeCapabilities) {
             Invoke-AIConfigMutation {
                 $storedModel = $script:Config.models[$Name]
                 $storedModel.capabilities.streaming = $true
-                $storedModel.capabilities.toolCalling = [bool]$toolCallingSupported
-                $storedModel.capabilities.usage = $usageReported
+                $storedModel.capabilities.toolCalling = $true
+                $storedModel.capabilities.usage = $result.UsageReported
                 $storedModel.lastTestUtc = [DateTime]::UtcNow.ToString('O')
             }
         }
-
-        [pscustomobject]@{
-            Name = $Name; Success = $true; Endpoint = [string]$model.endpoint; ModelId = [string]$model.modelId
-            ModelListAvailable = $modelListAvailable; ModelListed = $modelListed; AvailableModelCount = $remote.Count
-            GenerationProbed = $true; ToolCallingProbed = [bool]$ProbeCapabilities
-            ToolCallingSupported = $toolCallingSupported; UsageReported = $usageReported
-            Response = Protect-AIText $probe.Text 2048; Warning = $listWarning; Error = $null
-        }
+        $result.Success = $true
+        $result
     } finally { $plain = $null }
 }

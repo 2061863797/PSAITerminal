@@ -1,6 +1,6 @@
 ﻿@{
     RootModule = 'PSAITerminal.psm1'
-    ModuleVersion = '2.0.2'
+    ModuleVersion = '2.0.3'
     GUID = 'ac841eb9-b63e-4dd0-9974-c6e7ca4a1682'
     Author = 'LXT'
     CompanyName = 'PSAITerminal'
@@ -30,7 +30,7 @@
             Tags = @('AI', 'Terminal', 'PowerShell', 'PSReadLine', 'Windows')
             LicenseUri = 'https://opensource.org/license/mit'
             ProjectUri = 'https://github.com/2061863797/PSAITerminal'
-            ReleaseNotes = '2.0.2：拒绝流式响应中被截断或同时返回的多条工具提议。普通文本中途断开时保留已接收内容并标明不完整。'
+            ReleaseNotes = '2.0.3：保留网络中断、超时或服务端报错前的文本，拒绝不完整和重复的工具调用，避免模型探测失败时覆盖配置。'
         }
     }
 }

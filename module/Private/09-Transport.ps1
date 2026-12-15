@@ -214,29 +214,160 @@ function Write-AIStreamText([string]$Text, [switch]$First) {
 function Read-AIStreamPayloads([IO.StreamReader]$Reader, [Threading.CancellationToken]$CancellationToken) {
     $data = [Collections.Generic.List[string]]::new()
     $dataCharacters = 0
+    $eventName = ''
     while ($null -ne ($line = [PSAITerminal.AITerminalHttpContent]::ReadLine($Reader, $CancellationToken))) {
         if ($line.Length -gt 1MB) { throw '模型流式响应的单行数据超过 1 MiB 上限。' }
-        if (-not $line) {
-            if ($data.Count) { $data -join "`n"; $data.Clear(); $dataCharacters = 0 }
-            continue
+        if ($line.StartsWith(':') -or $line.StartsWith('retry:')) { continue }
+        $isData = $line.StartsWith('data:')
+        $part = if ($isData) { $line.Substring(5).TrimStart() } else { $line.Trim() }
+        $raw = -not $isData -and ($part.StartsWith('{') -or $part -ceq '[DONE]')
+        # 兼容缺少空行的独立 JSON 分片和裸 JSON 行，保留 SSE 事件名。
+        $boundary = -not $line -or $line.StartsWith('id:') -or $line.StartsWith('event:') -or $raw
+        if ($data.Count -and $isData) {
+            $boundary = $part -ceq '[DONE]' -or ($part.StartsWith('{') -and $data[0].StartsWith('{') -and
+                $data[$data.Count-1].TrimEnd().EndsWith('}'))
         }
-        if ($line.StartsWith('id:') -and $data.Count) { $data -join "`n"; $data.Clear(); $dataCharacters = 0 }
-        if ($line.StartsWith(':') -or $line.StartsWith('event:') -or $line.StartsWith('id:') -or $line.StartsWith('retry:')) {
-            continue
+        if ($data.Count -and $boundary) {
+            [pscustomobject]@{Event=$eventName;Data=($data -join "`n")}
+            $data.Clear(); $dataCharacters = 0; $eventName = ''
         }
-        if ($line.StartsWith('data:')) {
-            $part = $line.Substring(5).TrimStart()
-            if ($data.Count -and $part.StartsWith('{') -and $data[0].StartsWith('{')) { $data -join "`n"; $data.Clear(); $dataCharacters = 0 }
-            $dataCharacters += $part.Length
+        if ($eventName -eq 'error' -and (-not $line -or $line.StartsWith('event:'))) {
+            [pscustomobject]@{Event=$eventName;Data=''}
+        }
+        if (-not $line) { $eventName = ''; continue }
+        if ($line.StartsWith('event:')) { $eventName = $line.Substring(6).Trim(); continue }
+        if ($raw) {
+            [pscustomobject]@{Event=$eventName;Data=$part}
+            $eventName = ''
+        } elseif ($isData) {
+            $dataCharacters += $part.Length + 1
             if ($dataCharacters -gt 1MB) { throw '模型流式响应的单个事件超过 1 MiB 上限。' }
             $data.Add($part)
         }
-        elseif ($line.TrimStart().StartsWith('{') -or $line.Trim() -eq '[DONE]') {
-            if ($data.Count) { $data -join "`n"; $data.Clear(); $dataCharacters = 0 }
-            $line.Trim()
+    }
+    if ($data.Count -or $eventName -eq 'error') { [pscustomobject]@{Event=$eventName;Data=($data -join "`n")} }
+}
+
+# Get-AIProperty 会展开单元素数组。工具字段要保留原始类型，不能把数组误认成字符串。
+function Get-AIStreamField($Object, [string]$Name) {
+    if ($null -ne $Object -and $Object.PSObject.Properties[$Name]) {
+        return ,$Object.PSObject.Properties[$Name].Value
+    }
+}
+
+function Read-AIOpenAIChunk($Chunk, $State, $Calls) {
+    $usage = Get-AIProperty $Chunk 'usage'
+    if ($usage) {
+        $State.InputTokens = [long](Get-AIProperty $usage 'prompt_tokens')
+        $State.OutputTokens = [long](Get-AIProperty $usage 'completion_tokens')
+    }
+    $choices = Get-AIStreamField $Chunk 'choices'
+    if ($usage -and ($null -eq $choices -or ($choices -is [array] -and $choices.Count -eq 0))) { return }
+    if ($choices -isnot [array] -or $choices.Count -ne 1) { throw '协议错误，必须返回唯一的回答分支。' }
+    $choice = $choices[0]
+    $choiceIndex = Get-AIStreamField $choice 'index'
+    if ($State.Reason -or ($null -ne $choiceIndex -and (($choiceIndex -isnot [int] -and $choiceIndex -isnot [long]) -or $choiceIndex -ne 0))) {
+        throw '协议错误，回答分支重复或已结束。'
+    }
+    $delta = Get-AIStreamField $choice 'delta'
+    if ($null -ne $delta -and $delta -isnot [Management.Automation.PSCustomObject]) { throw '协议错误，delta 类型无效。' }
+    if ($null -ne (Get-AIStreamField $delta 'function_call')) { throw '不支持旧式 function_call 工具提议。' }
+    $parts = Get-AIStreamField $delta 'tool_calls'
+    if ($null -ne $parts) {
+        if ($parts -isnot [array]) { throw '工具分片必须是数组。' }
+        if ($parts.Count -gt 1) { throw '模型一次给出了多条工具提议。' }
+        foreach ($call in $parts) {
+            $index = Get-AIStreamField $call 'index'
+            if ($null -eq $index) { $index = 0 }
+            if ($index -isnot [int] -and $index -isnot [long]) { throw '工具调用索引无效。' }
+            if ($index -ne 0) { throw '模型一次给出了多条工具提议或索引无效。' }
+            $id = Get-AIStreamField $call 'id'
+            $type = Get-AIStreamField $call 'type'
+            $fn = Get-AIStreamField $call 'function'
+            $name = Get-AIStreamField $fn 'name'
+            $arguments = Get-AIStreamField $fn 'arguments'
+            if (($null -ne $type -and ($type -isnot [string] -or $type -cne 'function')) -or
+                ($null -ne $id -and $id -isnot [string]) -or ($null -ne $name -and $name -isnot [string]) -or
+                ($null -ne $arguments -and $arguments -isnot [string]) -or ($null -eq $id -and $null -eq $name -and $null -eq $arguments)) {
+                throw '工具调用分片格式无效。'
+            }
+            if (-not $Calls.Count) { $Calls['0'] = [ordered]@{id='';name='';arguments=''} }
+            $item = $Calls['0']
+            if ($null -ne $id) {
+                if ($item.id -and -not $id.Equals($item.id)) { throw '同一索引出现多条工具提议。' }
+                $item.id = $id
+            }
+            $item.name += $name
+            $item.arguments += $arguments
         }
     }
-    if ($data.Count) { $data -join "`n" }
+    $reason = Get-AIStreamField $choice 'finish_reason'
+    if ($null -ne $reason -and $reason -isnot [string]) { throw '协议错误，finish_reason 无效。' }
+    $State.Reason = [string]$reason
+    Get-AIStreamField $delta 'content'
+}
+
+function Read-AIAnthropicChunk($Chunk, $State, $Calls) {
+    $type = Get-AIStreamField $Chunk 'type'
+    $index = Get-AIStreamField $Chunk 'index'
+    $key = [string]$index
+    $delta = Get-AIStreamField $Chunk 'delta'
+    if ($type -like 'content_block_*' -and $State.Reason) { throw '协议错误，停止后仍有内容块。' }
+    if ($type -like 'content_block_*' -and $null -ne $index -and
+        (($index -isnot [long] -and $index -isnot [int]) -or $index -lt 0)) { throw '协议错误，内容块索引无效。' }
+    switch -CaseSensitive ($type) {
+        'message_start' {
+            if ($State.Started -or $Calls.Count -or $State.Reason) { throw '协议错误，重复的 message_start。' }
+            $State.Started = $true
+            $usage = Get-AIProperty (Get-AIProperty $Chunk 'message') 'usage'
+            if ($usage) {
+                $State.InputTokens = [long](Get-AIProperty $usage 'input_tokens')
+                $State.OutputTokens = [long](Get-AIProperty $usage 'output_tokens')
+            }
+        }
+        'content_block_start' {
+            $block = Get-AIStreamField $Chunk 'content_block'
+            $kind = Get-AIStreamField $block 'type'
+            if ($kind -isnot [string]) { throw '协议错误，内容块类型无效。' }
+            if ($Calls.Contains($key)) { throw '工具块索引重复。' }
+            if ($kind -ceq 'tool_use') {
+                if ($Calls.Count) { throw '模型一次给出了多条工具提议。' }
+                if ($null -eq $index) { throw '工具块缺少索引。' }
+                $initial = Get-AIStreamField $block 'input'
+                $arguments = ''
+                if ($null -ne $initial) {
+                    if ($initial -isnot [Management.Automation.PSCustomObject]) { throw '工具参数必须是 JSON 对象。' }
+                    if (@($initial.PSObject.Properties).Count) { $arguments = ConvertTo-Json -InputObject $initial -Depth 30 -Compress }
+                }
+                $Calls[$key] = [ordered]@{id=(Get-AIStreamField $block 'id');name=(Get-AIStreamField $block 'name');arguments=$arguments}
+            } elseif ($kind -ceq 'text') { Get-AIStreamField $block 'text' }
+        }
+        'content_block_delta' {
+            $kind = Get-AIStreamField $delta 'type'
+            if ($kind -is [string] -and $kind -ceq 'input_json_delta') {
+                $part = Get-AIStreamField $delta 'partial_json'
+                if ($State.BlockClosed -or -not $Calls.Contains($key) -or $part -isnot [string]) { throw '工具参数分片没有匹配的开放工具块。' }
+                $Calls[$key].arguments += $part
+            } elseif ($Calls.Contains($key)) { throw '工具块中出现了非参数分片。' }
+            else { Get-AIStreamField $delta 'text' }
+        }
+        'content_block_stop' {
+            if ($Calls.Contains($key)) {
+                if ($State.BlockClosed) { throw '工具块重复结束。' }
+                $State.BlockClosed = $true
+            }
+        }
+        'message_delta' {
+            $reason = Get-AIStreamField $delta 'stop_reason'
+            if ($null -ne $reason) {
+                if ($State.Reason -or $reason -isnot [string]) { throw '协议错误，stop_reason 重复或无效。' }
+                $State.Reason = $reason
+            }
+            $usage = Get-AIProperty $Chunk 'usage'
+            if ($usage) { $State.OutputTokens = [long](Get-AIProperty $usage 'output_tokens') }
+        }
+        'message_stop' { $State.Terminal = $true }
+    }
 }
 
 function Invoke-AIModelText {
@@ -247,7 +378,8 @@ function Invoke-AIModelText {
         [switch]$EnableTools,
         [AllowNull()][string]$SecretOverride,
         [AllowNull()][Collections.IList]$Messages = $null,
-        [Threading.CancellationToken]$CancellationToken = [Threading.CancellationToken]::None
+        [Threading.CancellationToken]$CancellationToken = [Threading.CancellationToken]::None,
+        [hashtable]$RequestState = @{}
     )
     $endpoint = Resolve-AIRequestEndpoint $Model
     $secret = if ($PSBoundParameters.ContainsKey('SecretOverride')) { $SecretOverride } else { Get-AISecret ([string]$Model.name) }
@@ -258,6 +390,7 @@ function Invoke-AIModelText {
     $timeoutSource = [Threading.CancellationTokenSource]::new([TimeSpan]::FromSeconds([int]$script:Config.execution.requestTimeoutSeconds))
     $linkedSource = [Threading.CancellationTokenSource]::CreateLinkedTokenSource($CancellationToken, $timeoutSource.Token)
     $requestToken = $linkedSource.Token
+    $RequestState.Status = 'NetworkError'
     $attempt = 0
     $response = $null
     $request = $null
@@ -268,6 +401,7 @@ function Invoke-AIModelText {
         try {
             $response = [PSAITerminal.AITerminalHttpTransport]::Send(
                 $client, $request, [Net.Http.HttpCompletionOption]::ResponseHeadersRead, $requestToken)
+            $RequestState.Connected = $true
             $status = [int]$response.StatusCode
             if (($status -in @(408,429) -or $status -in 500..599) -and $attempt -lt 2) {
                 [void][PSAITerminal.AITerminalHttpContent]::ReadString($response.Content, 1MB, $requestToken)
@@ -278,11 +412,13 @@ function Invoke-AIModelText {
                 continue
             }
             if (-not $response.IsSuccessStatusCode) {
+                $RequestState.Status = 'HttpError'
                 $errorBody = [PSAITerminal.AITerminalHttpContent]::ReadString($response.Content, 65536, $requestToken)
                 throw "模型接口返回 HTTP $status：$([PSAITerminal.AITerminalSecurity]::ProtectText($errorBody,[string[]]@($secret),2048))"
             }
             break
         } catch {
+            if ($timeoutSource.IsCancellationRequested) { $RequestState.Status = 'Timeout' }
             if ($request) { $request.Dispose() }
             if ($response) { $response.Dispose() }
             $client.Dispose(); $linkedSource.Dispose(); $timeoutSource.Dispose()
@@ -291,117 +427,122 @@ function Invoke-AIModelText {
     }
 
     $text = [Text.StringBuilder]::new()
-    $parsed = 0
-    $responseState = [ordered]@{Terminal=$false;Truncated=$false;InputTokens=0L;OutputTokens=0L}
+    $state = @{Started=$false;Terminal=$false;Reason='';BlockClosed=$false;InputTokens=0L;OutputTokens=0L}
     $first = $true
     $toolCalls = [ordered]@{}
     $sanitizer = [PSAITerminal.AITerminalStreamingTextSanitizer]::new()
     $reader = $null
+    $failure = $null
+    $openAI = $Model.protocol -eq 'OpenAIChat'
+    $RequestState.Status = 'ProtocolError'
     try {
         $reader = [IO.StreamReader]::new(
-            [PSAITerminal.AITerminalHttpContent]::ReadStream($response.Content, $requestToken))
+            [PSAITerminal.AITerminalHttpContent]::ReadStream($response.Content, $requestToken),
+            [Text.UTF8Encoding]::new($false,$true))
         Read-AIStreamPayloads $reader $requestToken | ForEach-Object {
-            $payload = [string]$_
-            if (-not $payload) { return }
-            if ($payload -eq '[DONE]') {
-                if ($Model.protocol -eq 'OpenAIChat') { $responseState.Terminal = $true }
+            $payload = $_.Data
+            $eventName = $_.Event
+            if ($eventName -eq 'error') { $RequestState.Status = 'ServerError' }
+            if ($payload -ceq '[DONE]' -and $openAI -and $eventName -ne 'error') {
+                if ($state.Terminal) { throw '协议错误，重复的 [DONE]。' }
+                $state.Terminal = $true
                 return
             }
-            try { $chunk = $payload | ConvertFrom-Json -ErrorAction Stop }
-            catch { throw "模型接口返回了无法解析的流数据：$(Protect-AIText $payload 1024)" }
-            $parsed++
-            $delta = $null
-            switch ([string]$Model.protocol) {
-                'OpenAIChat' {
-                    $usage = Get-AIProperty $chunk 'usage'
-                    if ($usage) { $responseState.InputTokens=[long](Get-AIProperty $usage 'prompt_tokens');$responseState.OutputTokens=[long](Get-AIProperty $usage 'completion_tokens') }
-                    $choices = @(Get-AIProperty $chunk 'choices')
-                    if ($choices.Count) {
-                        $choice = $choices[0]
-                        $choiceDelta = Get-AIProperty $choice 'delta'
-                        $delta = Get-AIProperty $choiceDelta 'content'
-                        foreach ($call in @(Get-AIProperty $choiceDelta 'tool_calls')) {
-                            if (-not $call) { continue }
-                            $index = [string](Get-AIProperty $call 'index')
-                            $id = [string](Get-AIProperty $call 'id')
-                            $function = Get-AIProperty $call 'function'
-                            if (-not (Test-AIMapContains $toolCalls $index)) {
-                                $toolCalls[$index] = [ordered]@{id=$id;name='';arguments=''}
-                            }
-                            if ($id) { $toolCalls[$index].id = $id }
-                            $name = [string](Get-AIProperty $function 'name')
-                            if ($name) { $toolCalls[$index].name += $name }
-                            $arguments = [string](Get-AIProperty $function 'arguments')
-                            if ($arguments) { $toolCalls[$index].arguments += $arguments }
-                        }
-                        $reason = [string](Get-AIProperty $choice 'finish_reason')
-                        if ($reason -in @('stop','tool_calls','function_call')) { $responseState.Terminal = $true }
-                        elseif ($reason) { $responseState.Truncated = $true }
-                    }
-                }
-                'Anthropic' {
-                    $type = [string](Get-AIProperty $chunk 'type')
-                    if ($type -eq 'content_block_start') {
-                        $block = Get-AIProperty $chunk 'content_block'
-                        if ([string](Get-AIProperty $block 'type') -eq 'tool_use') {
-                            $key = [string](Get-AIProperty $chunk 'index')
-                            $initialInput = Get-AIProperty $block 'input'
-                            $hasInitialInput = $initialInput -and (
-                                ($initialInput -is [Collections.IDictionary] -and $initialInput.Count -gt 0) -or
-                                ($initialInput -isnot [Collections.IDictionary] -and @($initialInput.PSObject.Properties).Count -gt 0))
-                            $initialArguments = if ($hasInitialInput) {
-                                $initialInput | ConvertTo-Json -Depth 30 -Compress
-                            } else { '' }
-                            $toolCalls[$key] = [ordered]@{id=[string](Get-AIProperty $block 'id');name=[string](Get-AIProperty $block 'name');arguments=$initialArguments}
-                        }
-                    }
-                    elseif ($type -eq 'content_block_delta') {
-                        $blockDelta = Get-AIProperty $chunk 'delta'
-                        $delta = Get-AIProperty $blockDelta 'text'
-                        if ([string](Get-AIProperty $blockDelta 'type') -eq 'input_json_delta') {
-                            $key = [string](Get-AIProperty $chunk 'index')
-                            if (Test-AIMapContains $toolCalls $key) { $toolCalls[$key].arguments += [string](Get-AIProperty $blockDelta 'partial_json') }
-                        }
-                    }
-                    elseif ($type -eq 'message_stop') { $responseState.Terminal = $true }
-                    elseif ($type -eq 'message_delta') {
-                        $reason = [string](Get-AIProperty (Get-AIProperty $chunk 'delta') 'stop_reason')
-                        if ($reason -in @('max_tokens','model_context_window_exceeded','refusal')) {
-                            $responseState.Truncated = $true
-                        }
-                    }
-                    $usage = Get-AIProperty (Get-AIProperty $chunk 'message') 'usage'
-                    if ($usage) { $responseState.InputTokens=[long](Get-AIProperty $usage 'input_tokens');$responseState.OutputTokens=[long](Get-AIProperty $usage 'output_tokens') }
-                    # message_delta 携带最终输出用量。
-                    $finalUsage = Get-AIProperty $chunk 'usage'
-                    if ($type -eq 'message_delta' -and $finalUsage) { $responseState.OutputTokens=[long](Get-AIProperty $finalUsage 'output_tokens') }
-                }
+            try {
+                [PSAITerminal.StreamJson]::ValidateObject($payload)
+                $chunk = $payload | ConvertFrom-Json -ErrorAction Stop
+            } catch {
+                throw [FormatException]::new("模型接口返回了无法解析的流数据：$($_.Exception.Message)", $_.Exception)
             }
+            $streamError = Get-AIStreamField $chunk 'error'
+            $type = Get-AIStreamField $chunk 'type'
+            if ($eventName -eq 'error' -or $type -eq 'error' -or $null -ne $streamError) {
+                $RequestState.Status = 'ServerError'
+                $detail = Get-AIProperty $streamError 'message'
+                if (-not $detail) { $detail = Get-AIProperty $chunk 'message' }
+                if (-not $detail -and $streamError -is [string]) { $detail = $streamError }
+                $message = "$(Get-AIProperty $streamError 'type') $detail"
+                throw "模型服务端流式错误：$([PSAITerminal.AITerminalSecurity]::ProtectText($message,[string[]]@($secret),2048))"
+            }
+            if ($state.Terminal) { throw '协议错误，结束事件后仍有数据。' }
+            if ($openAI) {
+                $delta = Read-AIOpenAIChunk $chunk $state $toolCalls
+            } else {
+                if ($type -isnot [string] -or ($eventName -and $eventName -cne $type)) { throw '协议错误，事件名与类型不一致。' }
+                $delta = Read-AIAnthropicChunk $chunk $state $toolCalls
+            }
+            if ($null -ne $delta -and $delta -isnot [string]) { throw '协议错误，文本分片必须是字符串。' }
             if ($delta) {
-                $safeDelta = $sanitizer.Sanitize([string]$delta)
+                $safeDelta = $sanitizer.Sanitize($delta)
                 if ($text.Length + $safeDelta.Length -gt 1MB) { throw '模型文本响应超过 1 MiB 上限。' }
                 [void]$text.Append($safeDelta)
                 if (-not $NoRender -and $safeDelta) { Write-AIStreamText $safeDelta -First:$first; $first = $false }
             }
-            if ($toolCalls.Count -gt 8) { throw '模型一次返回的工具调用超过 8 个。' }
-            foreach ($toolCall in $toolCalls.Values) {
-                if ([string]$toolCall.name -and ([string]$toolCall.name).Length -gt 128) { throw '模型工具名称过长。' }
-                if ([string]$toolCall.arguments -and ([string]$toolCall.arguments).Length -gt 65536) { throw '模型工具参数超过 64 KiB 上限。' }
+            foreach ($call in $toolCalls.Values) {
+                if ($call.name -isnot [string] -or $call.name.Length -gt 128) { throw '模型工具名称无效。' }
+                if ($call.arguments.Length -gt 65536) { throw '模型工具参数超过 64 KiB 上限。' }
             }
         }
-        if (-not $NoRender -and -not $first) { Write-Host '' }
+        $requestToken.ThrowIfCancellationRequested()
+        if (($openAI -and $state.Reason -cin @('length','content_filter')) -or
+            (-not $openAI -and $state.Reason -cin @('max_tokens','model_context_window_exceeded','refusal'))) {
+            $RequestState.Status = 'Truncated'
+            throw "模型回复被截断，工具提议不完整（$($state.Reason)）。"
+        }
+        if ($state.InputTokens -lt 0 -or $state.OutputTokens -lt 0) {
+            $state.InputTokens = 0L; $state.OutputTokens = 0L
+            throw '协议错误，Token 用量不能为负数。'
+        }
+        if ($toolCalls.Count) {
+            if (-not $EnableTools -or ($openAI -and $state.Reason -cne 'tool_calls') -or
+                (-not $openAI -and (-not $state.Terminal -or -not $state.BlockClosed -or $state.Reason -cne 'tool_use'))) {
+                throw '模型工具提议不完整或未启用工具，已丢弃。'
+            }
+            foreach ($call in $toolCalls.Values) {
+                if ($null -ne $call.id -and ($call.id -isnot [string] -or $call.id -match '[\s\p{C}]' -or $call.id.Length -gt 512)) {
+                    throw '工具调用 ID 无效。'
+                }
+                $call.arguments = ConvertFrom-AIToolArguments $call
+                if ($call.arguments.Count -ne 2 -or $call.arguments.Keys -cnotcontains 'command' -or $call.arguments.Keys -cnotcontains 'purpose') {
+                    throw '工具参数必须且只能包含 command 和 purpose。'
+                }
+            }
+        } else {
+            if (($openAI -and $state.Reason -and $state.Reason -cne 'stop') -or
+                (-not $openAI -and $state.Reason -and $state.Reason -cnotin @('end_turn','stop_sequence'))) {
+                throw '协议错误，结束原因与文本响应不符。'
+            }
+            if (-not $state.Terminal -and -not ($openAI -and $state.Reason -ceq 'stop')) {
+                $RequestState.Status = 'MissingEnd'
+                throw '模型流式响应缺少正常结束标志。'
+            }
+            if (-not $text.Length) { throw '模型没有返回文本或工具调用。' }
+        }
+        $RequestState.Status = 'Complete'
+    } catch {
+        $failure = $_.Exception
+        $cause = $failure.GetBaseException()
+        if ($CancellationToken.IsCancellationRequested -or $failure -is [Management.Automation.PipelineStoppedException]) {
+            $RequestState.Status = 'Cancelled'
+            $RequestState.PartialText = $text.ToString()
+            throw
+        }
+        if ($timeoutSource.IsCancellationRequested) { $RequestState.Status = 'Timeout' }
+        elseif ($cause -is [IO.IOException] -or $cause -is [Net.Sockets.SocketException] -or
+            $cause -is [Net.WebException] -or $cause -is [Net.Http.HttpRequestException]) { $RequestState.Status = 'NetworkError' }
+        $toolCalls.Clear()
+        $state.InputTokens = [Math]::Max(0L, $state.InputTokens)
+        $state.OutputTokens = [Math]::Max(0L, $state.OutputTokens)
+        if (-not $text.Length) { throw }
     } finally {
         if ($reader) { $reader.Dispose() }
-        $response.Dispose(); $request.Dispose(); $client.Dispose(); $linkedSource.Dispose(); $timeoutSource.Dispose(); $secret=$null
+        $response.Dispose(); $request.Dispose(); $client.Dispose(); $linkedSource.Dispose(); $timeoutSource.Dispose()
+        if (-not $NoRender -and -not $first) { Write-Host '' }
     }
-    if ($parsed -eq 0) { throw '模型流式响应中没有可解析的数据。' }
-    $complete = $responseState.Terminal -and -not $responseState.Truncated
-    if (-not $complete) {
-        if ($toolCalls.Count) { throw '模型工具提议不完整，已丢弃，请重试。' }
-        if (-not $text.Length) { throw '模型流式响应在完成标志之前中断。' }
-        if (-not $NoRender) { Write-Warning '模型回复可能不完整，已保留收到的文本，可要求模型继续。' }
+    $detail = if ($failure) { Protect-AIText ([PSAITerminal.AITerminalSecurity]::ProtectText($failure.Message,[string[]]@($secret),2048)) 2048 }
+    [pscustomobject]@{
+        Text=$text.ToString(); ToolCalls=@($toolCalls.Values); Complete=($RequestState.Status -eq 'Complete')
+        Status=$RequestState.Status; Error=$detail; Exception=$failure
+        InputTokens=[long]$state.InputTokens; OutputTokens=[long]$state.OutputTokens
     }
-    if ($toolCalls.Count -gt 1) { throw '模型一次给出了多条工具提议，请每次只提议一条命令。' }
-    if ($text.Length -eq 0 -and $toolCalls.Count -eq 0) { throw '模型没有返回文本或工具调用。' }
-    [pscustomobject]@{Text=$text.ToString();ToolCalls=@($toolCalls.Values);Complete=$complete;InputTokens=[long]$responseState.InputTokens;OutputTokens=[long]$responseState.OutputTokens}
 }

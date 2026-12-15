@@ -275,6 +275,9 @@ function Get-AISessionMessages([Collections.IDictionary]$Model, [string]$Instruc
         if (-not (Test-AITurnMeaningfulForContext $turn)) { continue }
         $role = if ([string]$turn.role -eq 'assistant') { 'assistant' } else { 'user' }
         $content = Format-AICompactTurnContent ([string]$turn.content)
+        if ($role -eq 'assistant' -and $turn.metadata.Contains('complete') -and $turn.metadata.complete -eq $false) {
+            $content += if ((Get-AILanguage) -eq 'en-US') { "`n[Incomplete response]" } else { "`n[回复不完整]" }
+        }
         if ([string]$turn.role -eq 'tool') { $content = $toolPrefix + $content }
         $messages.Add([ordered]@{ role = $role; content = (Protect-AIText $content -1) })
     }
@@ -293,5 +296,25 @@ function Invoke-AISessionModel([Collections.IDictionary]$Model, [string]$Instruc
     [switch]$NoRender, [Threading.CancellationToken]$CancellationToken = [Threading.CancellationToken]::None) {
     # @() 防止只有一条消息时 PowerShell 把列表展开成单个字典。
     $messages = @(Get-AISessionMessages $Model $Instruction)
-    Invoke-AIModelText -Model $Model -Messages $messages -EnableTools:$EnableTools -NoRender:$NoRender -CancellationToken $CancellationToken
+    $requestState = @{}
+    try {
+        $result = Invoke-AIModelText -Model $Model -Messages $messages -EnableTools:$EnableTools -NoRender:$NoRender `
+            -CancellationToken $CancellationToken -RequestState $requestState
+    } catch {
+        if ($requestState['PartialText']) {
+            Add-AISessionTurn 'assistant' $requestState.PartialText 'message' @{complete=$false;status='Cancelled'} | Out-Null
+        }
+        throw
+    }
+    # 普通对话和 Agent 共用唯一的落盘点。只记录状态，不把异常或服务端错误文本写入历史。
+    if ($result.Text) {
+        $metadata = if ($result.Complete) { @{} } else { @{complete=$false;status=$result.Status} }
+        Add-AISessionTurn 'assistant' $result.Text 'message' $metadata -InputTokens $result.InputTokens -OutputTokens $result.OutputTokens | Out-Null
+    } else {
+        Update-AISessionUsage $result.InputTokens $result.OutputTokens
+    }
+    if (-not $result.Complete -and -not $NoRender) {
+        Write-Warning "回复不完整（$($result.Status)），已保留收到的文本。$($result.Error)"
+    }
+    $result
 }

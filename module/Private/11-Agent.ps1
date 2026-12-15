@@ -1,18 +1,29 @@
 ﻿# AI 对话与 Agent：模型自行决定直接回答还是提议命令；命令经本地风险分级和用户批准后在调用者顶层作用域执行。
 # 任务状态只保存在内存中，会话轮次照常持久化，供后续对话使用。
 
-function ConvertFrom-AIToolCall($Call) {
-    if ([string](Get-AIProperty $Call 'name') -ne 'powershell') { throw '模型请求了未注册的工具。' }
+function ConvertFrom-AIToolArguments($Call) {
+    if (-not 'powershell'.Equals((Get-AIProperty $Call 'name'))) { throw '模型请求了未注册的工具。' }
     $arguments = Get-AIProperty $Call 'arguments'
     if ($arguments -isnot [Collections.IDictionary]) {
-        try { $arguments = ConvertFrom-AIJson ([string]$arguments) }
-        catch { throw 'powershell 工具参数不是有效 JSON。' }
+        try {
+            [PSAITerminal.StreamJson]::ValidateObject($arguments)
+            $arguments = ConvertFrom-AIJson $arguments
+        } catch { throw [FormatException]::new('powershell 工具参数不是唯一、完整的 JSON 对象。', $_.Exception) }
     }
     if ($arguments -isnot [Collections.IDictionary]) { throw 'powershell 工具参数必须是对象。' }
     $command = $arguments['command']
     if ($command -isnot [string] -or [string]::IsNullOrWhiteSpace($command) -or $command.Length -gt 16384) {
-        throw 'command 必须是非空字符串且不能超过 16384 个字符。'
+        throw '工具参数 command 必须是非空字符串且不能超过 16384 个字符。'
     }
+    if ($arguments.Contains('purpose') -and ($arguments['purpose'] -isnot [string] -or [string]::IsNullOrWhiteSpace($arguments['purpose']))) {
+        throw '工具参数 purpose 必须是非空字符串。'
+    }
+    $arguments
+}
+
+function ConvertFrom-AIToolCall($Call) {
+    $arguments = ConvertFrom-AIToolArguments $Call
+    $command = $arguments['command']
     if ((Protect-AIText $command -1) -cne $command) {
         throw '命令包含需要脱敏的敏感值或控制字符，不能改写后执行；请使用变量或凭据引用。'
     }
@@ -118,6 +129,7 @@ function Start-AIAgent([string]$Task) {
     catch { Write-Warning $_.Exception.Message; return $null }
     Add-AISessionTurn 'user' (Protect-AIText $Task 16384) 'task' | Out-Null
     $script:Agent = [ordered]@{ Model = $model; Steps = 0; Repairs = 0; Pending = $null
+        SeenCalls = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
         MaxSteps = [int]$script:Config.execution.maxAgentSteps }
     Invoke-AIAgentTurn
 }
@@ -151,13 +163,9 @@ function Invoke-AIAgentTurn {
         $useTools = [bool]$agent.Model.capabilities.toolCalling
         try { $response = Invoke-AISessionModel $agent.Model $null -EnableTools:$useTools }
         catch { return Stop-AIAgent "$(Get-AIText 'ModelRequestFailed')：$($_.Exception.Message)" }
-        if ($response.Text) {
-            Add-AISessionTurn 'assistant' $response.Text 'message' @{} -InputTokens ([long]$response.InputTokens) -OutputTokens ([long]$response.OutputTokens) | Out-Null
-        } else {
-            Update-AISessionUsage ([long]$response.InputTokens) ([long]$response.OutputTokens)
-        }
+        if (-not $response.Complete -or -not $useTools) { return Stop-AIAgent $null }
         $calls = @($response.ToolCalls)
-        if ($calls.Count -eq 0) { return Stop-AIAgent $null }
+        if ($calls.Count -ne 1) { return Stop-AIAgent $null }
 
         try { $proposal = ConvertFrom-AIToolCall $calls[0] }
         catch {
@@ -166,6 +174,8 @@ function Invoke-AIAgentTurn {
             Add-AISessionTurn 'tool' "$(Get-AIText 'InvalidProposal')：$($_.Exception.Message)" 'tool_result' | Out-Null
             continue
         }
+        $callKey = if ($calls[0].id) { "id:$($calls[0].id)" } else { "command:$($proposal.command)" }
+        if (-not $agent.SeenCalls.Add($callKey)) { return Stop-AIAgent '收到重复工具提议，已停止任务。' }
         $agent.Repairs = 0
         $agent.Steps++
         $decision = Request-AICommandApproval $proposal
@@ -280,8 +290,5 @@ function Invoke-PSAI {
     if (-not $text) { return Open-PSAISettings }
     $model = Assert-AIActiveModelReady
     Add-AISessionTurn 'user' $text 'message' | Out-Null
-    $result = Invoke-AISessionModel -Model $model -Instruction $null
-    if ($result.Text) {
-        Add-AISessionTurn 'assistant' $result.Text 'message' @{} -InputTokens ([long]$result.InputTokens) -OutputTokens ([long]$result.OutputTokens) | Out-Null
-    }
+    $null = Invoke-AISessionModel -Model $model -Instruction $null
 }

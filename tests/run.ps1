@@ -33,6 +33,7 @@ if ($isWindowsHost -and $env:ProgramW6432) {
 }
 [void][IO.Directory]::CreateDirectory($testRoot)
 $testsRoot = $PSScriptRoot
+$script:AssertionCount = 0
 . (Join-Path $testsRoot 'common.ps1')
 
 try {
@@ -41,6 +42,7 @@ try {
     $module = Get-Module PSAITerminal
     foreach ($suite in @(Get-ChildItem -LiteralPath (Join-Path $testsRoot 'suites') -Filter '*.Tests.ps1' -File | Sort-Object Name)) {
         . $suite.FullName
+        Write-Host "$($suite.Name) 通过，累计 $script:AssertionCount 项主套件断言。"
     }
     Write-Host 'PSAITerminal 完整回归测试通过。' -ForegroundColor Green
 } finally {

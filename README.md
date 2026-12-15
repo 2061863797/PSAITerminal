@@ -18,7 +18,7 @@ Install-Module -Name PSAITerminal -Repository PSGallery -Scope CurrentUser
 
 PowerShell 7 也可以用 `Install-PSResource -Name PSAITerminal -Repository PSGallery -Scope CurrentUser`。使用 GitHub Release 安装包时运行 `.\Install-PSAITerminal.ps1 -TargetHost Current`（`-TargetHost Both` 同时安装到 5.1 和 7）。
 
-源码版本为 `2.0.2`，已发布版本见 [PowerShell Gallery](https://www.powershellgallery.com/packages/PSAITerminal)，变更见 [更新日志](CHANGELOG.md)。从 1.0.x 升级是不兼容升级：请同时升级 Windows PowerShell 5.1 和 PowerShell 7 中的安装（`-TargetHost Both`），旧模型配置会自动迁移。
+源码版本为 `2.0.3`，已发布版本见 [PowerShell Gallery](https://www.powershellgallery.com/packages/PSAITerminal)，变更见 [更新日志](CHANGELOG.md)。从 1.0.x 升级是不兼容升级：请同时升级 Windows PowerShell 5.1 和 PowerShell 7 中的安装（`-TargetHost Both`），旧模型配置会自动迁移。
 
 > 发布包未做 Authenticode 签名。手动安装时请核对 Release 附带的 `SHA256SUMS-Windows.txt`。
 
@@ -90,6 +90,12 @@ Set-PSAITerminalOption -AutoApprove @()      # 清空
 
 Auto 和 AI 模式下，命令执行失败后提示 `命令失败 · 按 F7 诊断修复`。按 F7，AI 会先说明原因，再提议修正命令，同样需要你确认。不会自动调用模型。
 
+### 回复中断时
+
+看到“回复不完整”后，可以直接追问“请从上次中断处继续”。会话保留已接收的文字和中断状态。网络异常、超时、模型截断、协议错误或服务端报错都会使本次工具提议失效。
+
+OpenAI 兼容服务只发 `[DONE]` 时可以结束普通文本。工具调用须明确返回 `finish_reason: tool_calls`。Anthropic 需要关闭工具块、返回 `stop_reason: tool_use` 并发送 `message_stop`。每次只能提议一次 `powershell` 调用，参数只能包含非空字符串 `command` 和 `purpose`。同一任务内会拦截重复调用 ID，缺少 ID 时按相同命令文本去重。
+
 ## 快捷键
 
 | 快捷键 | 作用 |
@@ -102,6 +108,10 @@ Auto 和 AI 模式下，命令执行失败后提示 `命令失败 · 按 F7 诊�
 部分笔记本需要配合 Fn 键。
 
 ## 模型
+
+`Test-PSAIModel` 的 `Connected` 表示生成接口返回了 HTTP 响应头，`Complete` 表示生成完整结束，`HasText` 表示收到非空白文本。请用 `Success` 判断本次测试是否通过，失败时查看 `Status` 和 `Error`。列举模型失败只产生警告。
+
+`Test-PSAIModel -ProbeCapabilities` 会请求模型提议 `Get-Date`，不会执行命令。仅在验证通过后保存能力。仅返回文字、响应中断或提议无效时，`ToolCallingSupported` 为空，之前的配置保持不变。
 
 新增模型时可选择 OpenAI、Anthropic、Google Gemini、DeepSeek、本机服务（Ollama、LM Studio）或其他 OpenAI 兼容服务。除 Anthropic 外都使用 OpenAI 兼容接口；接口地址已含版本段（如 `/v1`、`/api/v3`）时原样使用，否则自动补 `/v1`。本机地址（`127.0.0.1`、`localhost`）可以不填 API Key。
 

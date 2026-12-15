@@ -39,7 +39,9 @@ function Stop-AgentScenario($Server) {
     $consumedAll
 }
 function Get-AgentTurns([int]$Last = 6) { @(& $module { param($n) @($script:CurrentSession.turns | Select-Object -Last $n) } $Last) }
-function New-AgentTool([string]$Command, [string]$Purpose = '测试目的') { ConvertTo-AIMockSse -ToolArguments ([ordered]@{command=$Command;purpose=$Purpose}) }
+function New-AgentTool([string]$Command, [string]$Purpose = '测试目的') {
+    ConvertTo-AIMockSse -ToolArguments ([ordered]@{command=$Command;purpose=$Purpose}) -ToolCallId ([guid]::NewGuid().ToString('N'))
+}
 
 # 1. 工具调用 → 回车默认执行 → 结果回传 → 文字结束；命令在调用者顶层作用域执行。
 $server = Start-AgentScenario @((New-AgentTool '$AgentScopeProbe=42; function Invoke-AgentProbe { 99 }; Get-Date | Out-Null'), (ConvertTo-AIMockSse '任务已完成。')) @('')

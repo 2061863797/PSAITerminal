@@ -69,6 +69,11 @@ MODELS
     used as is; otherwise /v1 is appended. Local endpoints may omit the API key.
     API keys are stored in Windows Credential Manager, never in the JSON configuration.
 
+STREAMING AND MODEL TESTS
+    If a reply is incomplete, ask the model to continue. The session keeps the
+    received text and discards pending tool calls. Test-PSAIModel -ProbeCapabilities
+    verifies a Get-Date proposal without running it. Failed probes leave settings intact.
+
 COMMON COMMANDS
     ai help | ai clear | ai new <title> | ai mode Off|AI|Auto
     Get-PSAIModel, Select-PSAIModel, Test-PSAIModel
